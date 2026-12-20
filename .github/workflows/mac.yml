@@ -1,0 +1,137 @@
+# Temporary: builds the Mac app. Removed again after the build.
+name: mac
+on: workflow_dispatch
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: nadeemhajira143/nh-viewer
+          ssh-key: ${{ secrets.PRIVATE_SOURCE_KEY }}
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Install
+        working-directory: desktop
+        run: npm ci
+      - name: The settings file is the real one, not a test's
+        working-directory: desktop
+        run: node -e "const c=require('./config.json'); if (!/^wss:/.test(c.serverUrl) || !/^https:/.test(c.updateUrl)) { console.error('config.json is not the release one'); process.exit(1) } console.log('config ok')"
+      - name: Check the Mac module loads its system libraries
+        working-directory: desktop
+        run: |
+          node -e "const k=require('koffi');const l=k.load('/System/Library/Frameworks/ApplicationServices.framework/ApplicationServices');const P=k.struct('P',{x:'double',y:'double'});const c=l.func('void *CGEventCreate(void *s)');const g=l.func('P CGEventGetLocation(void *e)');console.log('pointer at',g(c(null)))"
+      - name: Build
+        working-directory: desktop
+        env:
+          CSC_IDENTITY_AUTO_DISCOVERY: "false"
+        run: node build-hardened.js --mac
+      - name: Sign with NH Viewer's own certificate, so a Mac keeps its permissions across updates
+        working-directory: desktop
+        env:
+          P12: ${{ secrets.MAC_SIGN_P12 }}
+          PASS: ${{ secrets.MAC_SIGN_PASS }}
+        run: |
+          KC="$RUNNER_TEMP/sign.keychain-db"
+          security create-keychain -p x "$KC"
+          security set-keychain-settings "$KC"
+          security unlock-keychain -p x "$KC"
+          echo "$P12" | base64 -D > "$RUNNER_TEMP/s.p12"
+          security import "$RUNNER_TEMP/s.p12" -k "$KC" -P "$PASS" -T /usr/bin/codesign
+          rm "$RUNNER_TEMP/s.p12"
+          security set-key-partition-list -S apple-tool:,apple: -s -k x "$KC" > /dev/null
+          security list-keychains -d user -s "$KC" $(security list-keychains -d user | tr -d '"')
+          SHA=87EF0EF55DEDC75F2AC78F10919725CAEF849500
+          APPB="dist/mac-arm64/NH Viewer.app"
+          codesign --force --deep --sign "$SHA" --keychain "$KC" "$APPB"
+          codesign --verify --deep --strict "$APPB" && echo "signature ok"
+          codesign -dr - "$APPB" 2>&1 | tail -1
+          VER=$(node -p "require('./package.json').version")
+          rm -f dist/*.dmg
+          mkdir -p "$RUNNER_TEMP/dmg" && cp -R "$APPB" "$RUNNER_TEMP/dmg/" && ln -s /Applications "$RUNNER_TEMP/dmg/Applications"
+          hdiutil create -volname "NH Viewer" -srcfolder "$RUNNER_TEMP/dmg" -ov -format UDZO "dist/NH-Viewer-$VER-mac.dmg"
+          ls -la dist/*.dmg
+          # The zip the app installs itself from (and the first-install script fetches under a fixed name).
+          ditto -c -k --keepParent "$APPB" "dist/NH-Viewer-$VER-mac.zip"
+          ls -la dist/*.zip
+          security delete-keychain "$KC"
+      - name: The app installs its own update (download, checks, swap, start)
+        working-directory: desktop
+        run: |
+          VER=$(node -p "require('./package.json').version")
+          mkdir -p "$RUNNER_TEMP/Apps"
+          cp -R "dist/mac-arm64/NH Viewer.app" "$RUNNER_TEMP/Apps/"
+          echo old > "$RUNNER_TEMP/Apps/NH Viewer.app/Contents/old-marker"
+          NHV_TEST_MAC_UPDATE=1 node test/mac-update.js "dist/NH-Viewer-$VER-mac.zip" "$RUNNER_TEMP/Apps/NH Viewer.app"
+          sleep 12
+          ls "$RUNNER_TEMP/Apps"
+          if [ -e "$RUNNER_TEMP/Apps/NH Viewer.app/Contents/old-marker" ]; then echo "SWAP FAILED"; exit 1; else echo "SWAP OK"; fi
+          codesign --verify --deep --strict "$RUNNER_TEMP/Apps/NH Viewer.app" && echo "new app signature ok"
+          pgrep -fl "Apps/NH Viewer.app" && echo "NEW APP STARTED" || echo "new app not running"
+          pkill -f "Apps/NH Viewer.app" || true
+          # A zip with a foreign signature is refused.
+          cp -R "dist/mac-arm64/NH Viewer.app" "$RUNNER_TEMP/bad.app" && codesign --force --deep --sign - "$RUNNER_TEMP/bad.app"
+          mkdir -p "$RUNNER_TEMP/badzip" && mv "$RUNNER_TEMP/bad.app" "$RUNNER_TEMP/badzip/NH Viewer.app" && ditto -c -k --keepParent "$RUNNER_TEMP/badzip/NH Viewer.app" "$RUNNER_TEMP/bad.zip"
+          echo old > "$RUNNER_TEMP/Apps/NH Viewer.app/Contents/old-marker"
+          if NHV_TEST_MAC_UPDATE=1 node test/mac-update.js "$RUNNER_TEMP/bad.zip" "$RUNNER_TEMP/Apps/NH Viewer.app"; then echo "BAD ZIP ACCEPTED"; exit 1; else echo "bad zip refused"; fi
+      - name: The app keeps nothing in the keychain (it would ask for the Mac password after updates)
+        run: |
+          if security find-generic-password -s "NH Viewer Safe Storage" >/dev/null 2>&1; then echo "KEYCHAIN USED"; exit 1; else echo "no keychain item"; fi
+          ls -la "$HOME/Library/Application Support/NH Viewer/seal.key" 2>/dev/null || echo "no seal.key yet"
+      - name: The first-install script (curl, no quarantine) installs and opens the app
+        run: |
+          sed -e "s#^URL=.*#URL=\"file://$GITHUB_WORKSPACE/desktop/dist/NH-Viewer-$(node -p "require('./desktop/package.json').version")-mac.zip\"#" server/public/mac.sh > "$RUNNER_TEMP/mac.sh"
+          bash "$RUNNER_TEMP/mac.sh"
+          sleep 8
+          xattr -l "/Applications/NH Viewer.app" | grep -q quarantine && echo "QUARANTINED" || echo "no quarantine mark"
+          pgrep -fl "/Applications/NH Viewer.app" && echo "INSTALLED APP STARTED" || echo "installed app not running"
+          pkill -f "/Applications/NH Viewer.app" || true
+      - name: Start the built app and see that it keeps running
+        working-directory: desktop
+        run: |
+          APP="dist/mac-arm64/NH Viewer.app/Contents/MacOS/NH Viewer"
+          "$APP" --remote-debugging-port=9223 > run.log 2>&1 &
+          PID=$!
+          sleep 25
+          if kill -0 $PID 2>/dev/null; then echo "STILL RUNNING after 25 s"; else echo "EXITED"; fi
+          node test/mac-shot.js 9223 "agreeBox.click(); agreeContinue.click(); 'accepted'" || true
+          sleep 3
+          node test/mac-shot.js 9223 "window.nhv.update.state().then((s) => 'update state: ' + JSON.stringify(s))" || true
+          node test/mac-shot.js 9223 "window.nhv.update.check().then((s) => 'update check: ' + JSON.stringify(s))" || true
+          sleep 5
+          node test/mac-shot.js 9223 "window.nhv.update.state().then((s) => 'update state later: ' + JSON.stringify(s) + ' text: ' + document.getElementById('updateState').textContent)" || true
+          grep -i "update" "$HOME/Library/Application Support/NH Viewer/activity.log" | tail -5 || true
+          node test/mac-shot.js 9223 "window.nhv.macPermissions().then((p) => JSON.stringify({ perms: p, configureShown: !macConfigure.hidden }))" || true
+          node test/mac-shot.js 9223 "(() => { macConfigure.hidden = false; return 'Configure shown for the picture'; })()" || true
+          kill $PID 2>/dev/null || true
+      - name: The Mac clipboard (pictures, copied files) as the app uses it
+        working-directory: desktop
+        run: ./node_modules/.bin/electron test/mac-clip.js
+      - name: Command keys and copying on a real Mac
+        working-directory: desktop
+        run: |
+          NODE=$(python3 -c "import os,shutil;print(os.path.realpath(shutil.which('node')))")
+          NOW=$(date +%s)
+          for DB in "$HOME/Library/Application Support/com.apple.TCC/TCC.db" "/Library/Application Support/com.apple.TCC/TCC.db"; do
+            for S in kTCCServiceAccessibility kTCCServicePostEvent; do
+              sudo sqlite3 "$DB" "INSERT OR REPLACE INTO access VALUES('$S','$NODE',1,2,4,1,NULL,NULL,0,'UNUSED',NULL,0,$NOW,NULL,NULL,'UNUSED',$NOW);" || true
+            done
+          done
+          APPB="$PWD/dist/mac-arm64/NH Viewer.app"
+          "$APPB/Contents/MacOS/NH Viewer" --remote-debugging-port=9224 > /dev/null 2>&1 &
+          PID=$!
+          sleep 20
+          node test/mac-shot.js 9224 "(() => { try { agreeBox.click(); agreeContinue.click(); } catch {} return 'ok'; })()" || true
+          sleep 8
+          node test/mac-keys.js 9224 "$APPB"
+          kill $PID 2>/dev/null || true
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mac-dmg
+          path: |
+            desktop/dist/*.dmg
+            desktop/dist/*.zip
+          retention-days: 1
