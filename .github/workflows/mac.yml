@@ -112,6 +112,7 @@ jobs:
         working-directory: desktop
         run: ./node_modules/.bin/electron test/mac-clip.js
       - name: Command keys and copying on a real Mac
+        if: ${{ !cancelled() }}
         working-directory: desktop
         run: |
           NODE=$(python3 -c "import os,shutil;print(os.path.realpath(shutil.which('node')))")
@@ -130,6 +131,7 @@ jobs:
           node test/mac-keys.js 9224 "$APPB"
           kill $PID 2>/dev/null || true
       - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
         with:
           name: mac-dmg
           path: |
