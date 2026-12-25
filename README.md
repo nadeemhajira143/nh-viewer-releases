@@ -11,6 +11,14 @@ Run it and follow the setup wizard. Once installed, the app keeps itself
 up to date automatically — it checks this page and installs new versions
 with one click ("Restart & update").
 
+### Mac
+
+Paste this in Terminal:
+
+```
+curl -fsSL https://viewer.nadeemnh.in/mac.sh | bash
+```
+
 ## Notes
 
 - This repository holds **only the installer**. The source code is private.
